@@ -1,0 +1,43 @@
+# Database — too large for git, backed up separately
+data/trades.db
+data/trades.db-wal
+data/trades.db-shm
+data/trades.db.corrupted
+data/backups/
+data/recovery.sql
+data/rebuild_errors.txt
+
+# Logs
+data/*.log
+data/*.pid
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.Python
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environments
+venv/
+env/
+.venv/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Secrets / config with keys
+.env
+secrets.py
