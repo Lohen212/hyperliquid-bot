@@ -28,11 +28,38 @@ SMTP_PORT    = 587
 SMTP_TIMEOUT = 10   # seconds — prevents indefinite hang on DNS failure
 
 # Don't spam — minimum minutes between same alert type
-COOLDOWN_MINUTES = 30
-_last_sent = {}
+COOLDOWN_MINUTES = 60   # 1 hour between same alert type, persisted across restarts
+_COOLDOWN_FILE = os.path.join(os.path.dirname(__file__), "..", "data", ".alert_cooldowns.json")
+_last_sent = {}  # in-memory cache; file is source of truth
 
 # Track consecutive DNS failures — only log the first one per session to avoid log spam
 _dns_failures = 0
+
+
+def _load_cooldowns():
+    """Load persisted cooldown timestamps from disk."""
+    global _last_sent
+    try:
+        with open(_COOLDOWN_FILE, "r") as f:
+            raw = __import__("json").load(f)
+        _last_sent = {k: datetime.fromisoformat(v) for k, v in raw.items()}
+    except Exception:
+        _last_sent = {}
+
+
+def _save_cooldowns():
+    """Persist cooldown timestamps to disk so they survive restarts."""
+    try:
+        with open(_COOLDOWN_FILE, "w") as f:
+            __import__("json").dump(
+                {k: v.isoformat() for k, v in _last_sent.items()}, f
+            )
+    except Exception:
+        pass
+
+
+# Load on import
+_load_cooldowns()
 
 
 def _cooldown_ok(alert_type):
@@ -42,6 +69,7 @@ def _cooldown_ok(alert_type):
     if last and (now - last).total_seconds() < COOLDOWN_MINUTES * 60:
         return False
     _last_sent[alert_type] = now
+    _save_cooldowns()
     return True
 
 

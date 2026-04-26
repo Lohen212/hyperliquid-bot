@@ -330,6 +330,7 @@ def check_error_rate():
 CHART_ALERT_MIN_SIGNALS = 30     # need at least this many resolved signals
 CHART_ALERT_WR_THRESHOLD = 0.32  # below this 1h win rate → alert (thresholds may need raising)
 CHART_WIN_PCT = 0.5              # % move in signal direction counts as a win
+CHART_SILENT_HOURS = 12          # only alert if scanner hasn't fired in this many hours
 
 def check_chart_signal_performance(conn):
     """
@@ -369,7 +370,7 @@ def check_chart_signal_performance(conn):
         try:
             fired = datetime.fromisoformat(last_signal.replace("Z", "+00:00"))
             hours_ago = (datetime.now(timezone.utc) - fired).total_seconds() / 3600
-            if hours_ago > 6:
+            if hours_ago > CHART_SILENT_HOURS:
                 alerts.append(
                     f"CHART SCANNER SILENT — no chart signals in {hours_ago:.0f}h. "
                     f"chart_scanner.py may be down. Check data/chart_scanner.log."

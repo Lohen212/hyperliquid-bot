@@ -7,9 +7,10 @@ data/backups/
 data/recovery.sql
 data/rebuild_errors.txt
 
-# Logs
+# Logs and runtime state
 data/*.log
 data/*.pid
+data/.alert_cooldowns.json
 
 # Python
 __pycache__/
