@@ -87,7 +87,7 @@ TRAIL_DISTANCE_PCT = 0.008   # trail 0.8% behind the running high/low
 # Chart-only signal trading
 CHART_SIGNAL_MIN_SCORE = 70   # minimum composite score to open a chart trade
 CHART_SIGNAL_MIN_ALIGN = 2    # minimum TFs aligned
-CHART_SIGNAL_BASE_SIZE = 75.0 # base size — less conviction than a wallet signal
+CHART_SIGNAL_BASE_SIZE = 100.0 # base size — equal to wallet signal (Phase 1: TA-first)
 
 # Hybrid boost — wallet signal + chart signal agree in same window
 HYBRID_WINDOW_MIN = 30      # minutes to look back for a matching chart signal
@@ -282,6 +282,30 @@ def get_signal_leverage(coin, wallets):
     except Exception:
         pass
     return 1, 1, "cross"
+
+
+def get_atr_size_mult(atr_abs, price):
+    """
+    ATR-based position sizing multiplier.
+
+    High volatility (large ATR relative to price) → smaller position.
+    Low volatility (tight ATR) → standard or slightly larger position.
+
+    ATR % of price  →  size multiplier
+      ≥ 8%          →  0.50  (extreme — crypto blow-off or crash)
+      ≥ 5%          →  0.70  (high)
+      ≥ 3%          →  0.85  (elevated)
+      1–3%          →  1.00  (normal)
+      ≤ 1%          →  1.15  (compressed / low-vol breakout)
+    """
+    if atr_abs is None or price is None or price <= 0:
+        return 1.0
+    atr_pct = (atr_abs / price) * 100
+    if atr_pct >= 8.0:   return 0.50
+    if atr_pct >= 5.0:   return 0.70
+    if atr_pct >= 3.0:   return 0.85
+    if atr_pct <= 1.0:   return 1.15
+    return 1.0
 
 
 def get_kelly_multiplier(conn, coin):
@@ -617,9 +641,10 @@ def open_chart_trades(conn):
         if tp < sl * MIN_RR_RATIO:
             tp = min(MAX_TP, sl * MIN_RR_RATIO)
 
-        # Size — smaller base than wallet signal; adjusted by Kelly if we have history
+        # Size — base adjusted by Kelly (coin history) + ATR (volatility) + market context
         kelly_mult = get_kelly_multiplier(conn, coin)
-        size = round(CHART_SIGNAL_BASE_SIZE * kelly_mult, 2)
+        atr_mult   = get_atr_size_mult(atr_abs, price)
+        size = round(CHART_SIGNAL_BASE_SIZE * kelly_mult * atr_mult, 2)
         size = max(CONVICTION_SIZES["weak"], min(CONVICTION_SIZES["standard"] * 2, size))
 
         # Market context
@@ -1115,6 +1140,13 @@ def open_paper_trades(conn):
             size = round(size * oi_mult, 2)
             oi_signal_str = "rising" if oi_mult > 1.0 else ("liq_cascade" if oi_mult <= 0.55 else "dropping")
             tags = tags + f",oi:{oi_signal_str}"
+
+        # ATR sizing — high volatility = smaller position to control risk
+        _atr_size = get_atr_size_mult(atr_abs, price)
+        if _atr_size != 1.0:
+            size = round(size * _atr_size, 2)
+            if _atr_size < 1.0:
+                tags = tags + f",atr_size:{_atr_size:.2f}"
 
         # Quality score gate — thresholds are adaptive (learner tunes them from trade outcomes)
         # Falls back to defaults (65/55/42) until enough data accumulates

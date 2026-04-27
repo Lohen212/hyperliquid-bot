@@ -228,6 +228,153 @@ def calc_atr(candles, period=14):
         return None
 
 
+# ── Regime Detection ─────────────────────────────────────────────────────────
+
+def detect_regime(candles, adx_period=14, atr_period=14, lookback=20):
+    """
+    Classify current market regime from ADX + ATR ratio.
+
+    Returns one of:
+      'trending' — ADX > 25, directional movement dominates
+      'ranging'  — ADX < 20, price oscillating in a range
+      'choppy'   — ADX < 15 or ATR spike (>2x avg), noisy/dangerous
+
+    Regime shapes how signals should be interpreted:
+      trending → momentum signals reliable, trend-following works
+      ranging  → mean-reversion works, overbought/oversold more reliable
+      choppy   → reduce all conviction, tighten sizing
+    """
+    adx_val, _, _, adx_label = calc_adx(candles, period=adx_period)
+    atr_now = calc_atr(candles, period=atr_period)
+
+    if adx_val is None or atr_now is None:
+        return "unknown"
+
+    # Compute rolling average ATR for normalisation
+    try:
+        if len(candles) >= atr_period + lookback:
+            atr_history = []
+            for i in range(lookback):
+                subset = candles[:-(i + 1)] if i > 0 else candles
+                a = calc_atr(subset[-atr_period * 3:], period=atr_period)
+                if a:
+                    atr_history.append(a)
+            avg_atr = sum(atr_history) / len(atr_history) if atr_history else atr_now
+        else:
+            avg_atr = atr_now
+    except Exception:
+        avg_atr = atr_now
+
+    atr_ratio = atr_now / avg_atr if avg_atr > 0 else 1.0
+
+    # Choppy: very low ADX or extreme ATR spike
+    if adx_val < 15 or atr_ratio > 2.0:
+        return "choppy"
+
+    # Ranging: low ADX, ATR normal or compressed
+    if adx_val < 20:
+        return "ranging"
+
+    # Trending: ADX >= 20
+    return "trending"
+
+
+# ── CVD (Cumulative Volume Delta) ─────────────────────────────────────────────
+
+def calc_cvd(candles, lookback=20):
+    """
+    Candle-based CVD approximation.
+
+    Buy volume  = volume when close > open (buyers in control of that candle)
+    Sell volume = volume when close < open (sellers in control)
+    Neutral     = doji candles (close ≈ open) — split 50/50
+
+    Returns dict:
+      cvd_now      — raw cumulative delta for last `lookback` candles
+      cvd_slope    — linear slope of CVD over lookback (positive = rising buying pressure)
+      cvd_signal   — 'bullish' | 'bearish' | 'divergence_bear' | 'divergence_bull' | 'neutral'
+      cvd_score_delta — suggested score adjustment for trade direction
+    """
+    result = {
+        "cvd_now":         0.0,
+        "cvd_slope":       0.0,
+        "cvd_signal":      "neutral",
+        "cvd_score_delta": 0,
+    }
+    if len(candles) < lookback + 5:
+        return result
+    try:
+        recent = candles[-lookback:]
+        deltas = []
+        for c in recent:
+            o = float(c["o"])
+            h_c = float(c["c"])
+            v = float(c["v"])
+            body = h_c - o
+            body_range = abs(body)
+            candle_range = float(c["h"]) - float(c["l"])
+            if candle_range > 0:
+                body_ratio = body_range / candle_range
+            else:
+                body_ratio = 0.5
+            if body > 0:
+                delta = v * body_ratio        # buy volume
+            elif body < 0:
+                delta = -v * body_ratio       # sell volume
+            else:
+                delta = 0.0                   # doji
+            deltas.append(delta)
+
+        # Rolling CVD
+        cvd_series = []
+        running = 0.0
+        for d in deltas:
+            running += d
+            cvd_series.append(running)
+
+        result["cvd_now"] = round(cvd_series[-1], 2)
+
+        # Slope: compare first half vs second half avg
+        mid = len(cvd_series) // 2
+        first_avg  = sum(cvd_series[:mid]) / mid
+        second_avg = sum(cvd_series[mid:]) / (len(cvd_series) - mid)
+        slope = second_avg - first_avg
+        result["cvd_slope"] = round(slope, 2)
+
+        # Price slope over same window
+        price_start = float(recent[0]["c"])
+        price_end   = float(recent[-1]["c"])
+        price_up    = price_end > price_start
+
+        cvd_up = slope > 0
+
+        if price_up and cvd_up:
+            result["cvd_signal"] = "bullish"
+        elif not price_up and not cvd_up:
+            result["cvd_signal"] = "bearish"
+        elif price_up and not cvd_up:
+            result["cvd_signal"] = "divergence_bear"   # price up, sellers increasing — warning
+        elif not price_up and cvd_up:
+            result["cvd_signal"] = "divergence_bull"   # price down, buyers increasing — possible reversal
+        else:
+            result["cvd_signal"] = "neutral"
+
+        return result
+    except Exception:
+        return result
+
+
+def cvd_score_delta(cvd_result, is_long):
+    """Convert CVD signal into a score adjustment for the given direction."""
+    sig = cvd_result.get("cvd_signal", "neutral")
+    if is_long:
+        return {"bullish": 12, "divergence_bull": 8,
+                "neutral": 0, "bearish": -8, "divergence_bear": -12}.get(sig, 0)
+    else:
+        return {"bearish": 12, "divergence_bear": 8,
+                "neutral": 0, "bullish": -8, "divergence_bull": -12}.get(sig, 0)
+
+
 def calc_momentum(candles, lookback_candles=72):
     if len(candles) < lookback_candles:
         return 0.0
@@ -693,7 +840,8 @@ def analyze_timeframe(coin, direction, interval, candle_count, candles=None):
     if not candles:
         return {"score": 50, "rsi": None, "ema_signal": "unknown", "momentum": 0.0,
                 "adx": None, "adx_label": "unknown", "volume_ratio": 1.0,
-                "bb_pct_b": None, "bb_squeeze": False, "available": False}
+                "bb_pct_b": None, "bb_squeeze": False, "available": False,
+                "cvd_signal": "neutral"}
 
     closes = [float(c["c"]) for c in candles]
     score  = 50
@@ -825,6 +973,11 @@ def analyze_timeframe(coin, direction, interval, candle_count, candles=None):
         ms_delta = -ms_delta
     score += ms_delta
 
+    # ── CVD (Cumulative Volume Delta) ─────────────────────────────────────────
+    cvd_result = calc_cvd(candles)
+    cvd_delta  = cvd_score_delta(cvd_result, is_long)
+    score      += cvd_delta
+
     return {
         "score":            max(0, min(100, score)),
         "rsi":              rsi,
@@ -855,6 +1008,10 @@ def analyze_timeframe(coin, direction, interval, candle_count, candles=None):
         "ms_choch":         mstruct["choch"],
         "ms_last_sh":       mstruct["last_swing_high"],
         "ms_last_sl":       mstruct["last_swing_low"],
+        # CVD
+        "cvd_signal":       cvd_result["cvd_signal"],
+        "cvd_now":          cvd_result["cvd_now"],
+        "cvd_slope":        cvd_result["cvd_slope"],
         "available":        True,
     }
 
@@ -899,6 +1056,9 @@ def analyze(coin, direction):
         "nearest_resistance": None,
         "reasons":          [],
         "size_mult":        1.0,
+        # Phase 1 additions
+        "regime":           "unknown",
+        "cvd_signal":       "neutral",
     }
 
     # ── Fetch all timeframes ──────────────────────────────────────────────────
@@ -1098,6 +1258,50 @@ def analyze(coin, direction):
         if sr_label and sr_label not in ("no S/R data", "no key levels nearby"):
             result["reasons"].append(f"S/R (observing): {sr_label}")
 
+    # ── Regime detection (uses 1h candles already fetched above) ─────────────
+    # CVD from 1h timeframe
+    h1_cvd = tf_results.get("1h", {}).get("cvd_signal", "neutral")
+    result["cvd_signal"] = h1_cvd
+
+    if candles_1h:
+        regime = detect_regime(candles_1h)
+        result["regime"] = regime
+
+        if regime == "choppy":
+            # Low conviction environment: reduce score and future size
+            result["score"] = max(0, result["score"] - 10)
+            result["reasons"].append(
+                "Market regime: CHOPPY — ADX < 15 or ATR spike, reducing conviction"
+            )
+        elif regime == "ranging":
+            # Mean-reversion favoured: RSI extremes and BB signals more reliable
+            result["reasons"].append(
+                "Market regime: RANGING — oscillator signals (RSI, BB) most reliable"
+            )
+        elif regime == "trending":
+            # Momentum favoured: EMA stack / MACD most reliable
+            result["reasons"].append(
+                "Market regime: TRENDING — momentum signals most reliable"
+            )
+
+    # CVD reasoning
+    if h1_cvd == "bullish" and is_long:
+        result["reasons"].append("CVD bullish — buying pressure rising, confirms LONG")
+    elif h1_cvd == "bullish" and not is_long:
+        result["reasons"].append("CVD bullish — buying pressure rising, headwind for SHORT")
+    elif h1_cvd == "bearish" and not is_long:
+        result["reasons"].append("CVD bearish — selling pressure rising, confirms SHORT")
+    elif h1_cvd == "bearish" and is_long:
+        result["reasons"].append("CVD bearish — selling pressure rising, headwind for LONG")
+    elif h1_cvd == "divergence_bear" and is_long:
+        result["reasons"].append("CVD divergence bearish — price up but sellers increasing, LONG warning")
+        result["score"] = max(0, result["score"] - 5)
+    elif h1_cvd == "divergence_bull" and not is_long:
+        result["reasons"].append("CVD divergence bullish — price down but buyers increasing, SHORT warning")
+        result["score"] = max(0, result["score"] - 5)
+    elif h1_cvd == "divergence_bull" and is_long:
+        result["reasons"].append("CVD divergence bullish — buyers absorbing sells, potential reversal up")
+
     # ── Final verdict ─────────────────────────────────────────────────────────
     result["score"] = max(0, min(100, result["score"]))
 
@@ -1113,6 +1317,10 @@ def analyze(coin, direction):
     else:
         result["verdict"]   = "NO"
         result["size_mult"] = 0.0
+
+    # Regime-based size penalty (applied after verdict so it can't resurrect a NO)
+    if result["regime"] == "choppy" and result["verdict"] != "NO":
+        result["size_mult"] = round(result["size_mult"] * 0.75, 3)
 
     return result
 
