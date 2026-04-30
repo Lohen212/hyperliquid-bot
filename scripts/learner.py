@@ -1715,6 +1715,153 @@ def _build_coin_profiles(conn):
 
 # ── Main runner ───────────────────────────────────────────────────────────────
 
+def run_strategy_allocation_learner(conn):
+    """
+    Dynamically shifts size allocation between chart-only and wallet signals
+    based on which is actually performing better over a rolling window.
+
+    Reads recent closed trades and compares:
+      - chart signals  (tags LIKE '%signal_type:chart_only%')
+      - wallet signals (tags LIKE '%signal_type:wallet%')
+      - hybrid signals (tags LIKE '%signal_type:hybrid%')
+
+    Writes three multipliers to learned_thresholds:
+      strategy:chart_mult   — applied to CHART_SIGNAL_BASE_SIZE
+      strategy:wallet_mult  — applied to wallet trade sizing
+      strategy:hybrid_mult  — applied to hybrid boost sizing
+
+    Shifts gradually (0.1x per cycle), hard limits 0.5x–1.6x.
+    Auto-reverses when performance reverses — always follows what's working.
+    Requires STRATEGY_MIN_TRADES of each type before shifting.
+    """
+    STRATEGY_WINDOW     = 30    # rolling trades to evaluate per signal type
+    STRATEGY_MIN_TRADES =  8    # minimum of each type before shifting
+    STRATEGY_STEP       =  0.10 # max shift per learner cycle
+    STRATEGY_MIN_MULT   =  0.50 # never go below this
+    STRATEGY_MAX_MULT   =  1.60 # never go above this
+    STRATEGY_NEUTRAL    =  1.00 # default / recovery target
+
+    c   = conn.cursor()
+    now = datetime.now(timezone.utc).isoformat()
+
+    def _get_signal_stats(sig_type):
+        """Returns (count, win_rate, avg_pnl) for a signal type over last STRATEGY_WINDOW trades."""
+        if sig_type == "chart":
+            like = "%signal_type:chart_only%"
+        elif sig_type == "wallet":
+            like = "%signal_type:wallet%"
+        elif sig_type == "hybrid":
+            like = "%signal_type:hybrid%"
+        else:
+            return 0, 0.0, 0.0
+
+        c.execute("""
+            SELECT COUNT(*),
+                   SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END),
+                   AVG(pnl)
+            FROM (
+                SELECT pnl FROM paper_trades
+                WHERE status='closed' AND pnl IS NOT NULL AND pnl != 0
+                  AND tags LIKE ?
+                ORDER BY closed_at DESC LIMIT ?
+            )
+        """, (like, STRATEGY_WINDOW))
+        row = c.fetchone()
+        cnt, wins, avg_pnl = row if row else (0, 0, 0.0)
+        cnt     = cnt     or 0
+        wins    = wins    or 0
+        avg_pnl = avg_pnl or 0.0
+        wr      = wins / cnt if cnt > 0 else 0.0
+        return cnt, wr, avg_pnl
+
+    chart_cnt,  chart_wr,  chart_avg  = _get_signal_stats("chart")
+    wallet_cnt, wallet_wr, wallet_avg = _get_signal_stats("wallet")
+    hybrid_cnt, hybrid_wr, hybrid_avg = _get_signal_stats("hybrid")
+
+    # ── Chart vs Wallet allocation ────────────────────────────────────────────
+    # Only shift if we have enough data on both sides to compare fairly
+    if chart_cnt >= STRATEGY_MIN_TRADES and wallet_cnt >= STRATEGY_MIN_TRADES:
+        # Combined score: win rate (primary) + avg pnl direction (tiebreaker)
+        chart_score  = chart_wr  + (0.1 if chart_avg  > 0 else -0.1)
+        wallet_score = wallet_wr + (0.1 if wallet_avg > 0 else -0.1)
+
+        for pattern, cur_score, other_score in [
+            ("strategy:chart",  chart_score,  wallet_score),
+            ("strategy:wallet", wallet_score, chart_score),
+        ]:
+            _ensure_pattern(conn, pattern)
+            c.execute("SELECT size_mult FROM learned_thresholds WHERE pattern=?", (pattern,))
+            row = c.fetchone()
+            cur_mult = float(row[0]) if row else STRATEGY_NEUTRAL
+
+            if cur_score > other_score + 0.05:
+                # This signal type is outperforming — nudge size up
+                new_mult = min(STRATEGY_MAX_MULT, cur_mult + STRATEGY_STEP)
+            elif cur_score < other_score - 0.05:
+                # This signal type is underperforming — nudge size down
+                new_mult = max(STRATEGY_MIN_MULT, cur_mult - STRATEGY_STEP)
+            else:
+                # Similar performance — drift back toward neutral
+                if cur_mult > STRATEGY_NEUTRAL + 0.01:
+                    new_mult = max(STRATEGY_NEUTRAL, cur_mult - STRATEGY_STEP * 0.5)
+                elif cur_mult < STRATEGY_NEUTRAL - 0.01:
+                    new_mult = min(STRATEGY_NEUTRAL, cur_mult + STRATEGY_STEP * 0.5)
+                else:
+                    new_mult = cur_mult
+
+            new_mult = round(new_mult, 2)
+            if abs(new_mult - cur_mult) >= 0.01:
+                conn.execute("""
+                    UPDATE learned_thresholds SET size_mult=?, last_updated=? WHERE pattern=?
+                """, (new_mult, now, pattern))
+                direction_str = "↑ outperforming" if new_mult > cur_mult else "↓ underperforming"
+                _log_change(conn, pattern, "size_mult", cur_mult, new_mult,
+                            cur_score, chart_cnt if "chart" in pattern else wallet_cnt,
+                            f"strategy allocation {direction_str}: "
+                            f"chart WR={chart_wr*100:.0f}% avg={chart_avg:+.2f} | "
+                            f"wallet WR={wallet_wr*100:.0f}% avg={wallet_avg:+.2f}")
+                _log(f"  strategy: {pattern} {cur_mult:.2f}→{new_mult:.2f} "
+                     f"({direction_str})")
+
+    elif chart_cnt >= STRATEGY_MIN_TRADES and wallet_cnt < STRATEGY_MIN_TRADES:
+        # Not enough wallet data yet — set wallet mult to conservative until proven
+        pattern = "strategy:wallet"
+        _ensure_pattern(conn, pattern)
+        c.execute("SELECT size_mult FROM learned_thresholds WHERE pattern=?", (pattern,))
+        row = c.fetchone()
+        cur_mult = float(row[0]) if row else STRATEGY_NEUTRAL
+        if cur_mult > 0.70:
+            conn.execute("""
+                UPDATE learned_thresholds SET size_mult=0.70, last_updated=? WHERE pattern=?
+            """, (now, pattern))
+            _log(f"  strategy: wallet held at 0.70 — insufficient data ({wallet_cnt} trades)")
+
+    # ── Hybrid allocation (independent) ──────────────────────────────────────
+    if hybrid_cnt >= STRATEGY_MIN_TRADES:
+        pattern = "strategy:hybrid"
+        _ensure_pattern(conn, pattern)
+        c.execute("SELECT size_mult FROM learned_thresholds WHERE pattern=?", (pattern,))
+        row = c.fetchone()
+        cur_mult = float(row[0]) if row else STRATEGY_NEUTRAL
+
+        if hybrid_wr >= 0.62 and hybrid_avg > 0:
+            new_mult = min(STRATEGY_MAX_MULT, cur_mult + STRATEGY_STEP)
+        elif hybrid_wr < 0.40 or hybrid_avg < 0:
+            new_mult = max(STRATEGY_MIN_MULT, cur_mult - STRATEGY_STEP)
+        else:
+            new_mult = cur_mult
+
+        new_mult = round(new_mult, 2)
+        if abs(new_mult - cur_mult) >= 0.01:
+            conn.execute("""
+                UPDATE learned_thresholds SET size_mult=?, last_updated=? WHERE pattern=?
+            """, (new_mult, now, pattern))
+            _log(f"  strategy: hybrid_mult {cur_mult:.2f}→{new_mult:.2f} "
+                 f"(WR={hybrid_wr*100:.0f}% avg={hybrid_avg:+.2f})")
+
+    conn.commit()
+
+
 def _fast_track_bad_coins(conn):
     """
     Early warning system — acts before MIN_TRADES is reached.
@@ -1842,6 +1989,9 @@ def run_learner(conn):
     chart_updated = run_chart_learner(conn)
     if chart_updated:
         _log(f"── Chart learner — updated {chart_updated} scan threshold(s)")
+
+    # Dynamically shift size allocation between chart vs wallet signals
+    run_strategy_allocation_learner(conn)
 
     total_patterns = len(patterns)
     _log(f"── Learner done — {updated}/{total_patterns} patterns evaluated ──────────────────")

@@ -641,10 +641,11 @@ def open_chart_trades(conn):
         if tp < sl * MIN_RR_RATIO:
             tp = min(MAX_TP, sl * MIN_RR_RATIO)
 
-        # Size — base adjusted by Kelly (coin history) + ATR (volatility) + market context
-        kelly_mult = get_kelly_multiplier(conn, coin)
-        atr_mult   = get_atr_size_mult(atr_abs, price)
-        size = round(CHART_SIGNAL_BASE_SIZE * kelly_mult * atr_mult, 2)
+        # Size — base adjusted by Kelly (coin history) + ATR (volatility) + strategy allocation
+        kelly_mult    = get_kelly_multiplier(conn, coin)
+        atr_mult      = get_atr_size_mult(atr_abs, price)
+        strategy_mult = get_threshold(conn, "strategy", "chart", "size_mult")  # learned allocation
+        size = round(CHART_SIGNAL_BASE_SIZE * kelly_mult * atr_mult * strategy_mult, 2)
         size = max(CONVICTION_SIZES["weak"], min(CONVICTION_SIZES["standard"] * 2, size))
 
         # Market context
@@ -1029,10 +1030,12 @@ def open_paper_trades(conn):
         is_hybrid, hybrid_cs_id, hybrid_score, hybrid_align = check_hybrid_signal(conn, coin, direction)
         hybrid_size_mult = 1.0
         if is_hybrid:
-            hybrid_size_mult = HYBRID_SIZE_MULT
+            # Base hybrid multiplier × learned hybrid allocation
+            learned_hybrid = get_threshold(conn, "strategy", "hybrid", "size_mult")
+            hybrid_size_mult = HYBRID_SIZE_MULT * learned_hybrid
             tp = min(MAX_TP, tp * HYBRID_TP_MULT)
             tags = tags + f",signal_type:hybrid,hybrid:chart_score={int(hybrid_score or 0)}"
-            print(f"  HYBRID {coin} {direction}: wallet + chart agree (score={hybrid_score:.0f} align={hybrid_align}/4) → {HYBRID_SIZE_MULT}x size, TP +20%")
+            print(f"  HYBRID {coin} {direction}: wallet + chart agree (score={hybrid_score:.0f} align={hybrid_align}/4) → {hybrid_size_mult:.1f}x size, TP +20%")
         else:
             tags = tags + ",signal_type:wallet"
 
@@ -1147,6 +1150,12 @@ def open_paper_trades(conn):
             size = round(size * _atr_size, 2)
             if _atr_size < 1.0:
                 tags = tags + f",atr_size:{_atr_size:.2f}"
+
+        # Strategy allocation — learner shifts weight toward whichever signal type is winning
+        _strat_mult = get_threshold(conn, "strategy", "wallet", "size_mult")
+        if _strat_mult != 1.0:
+            size = round(size * _strat_mult, 2)
+            tags = tags + f",strat_w:{_strat_mult:.2f}"
 
         # Quality score gate — thresholds are adaptive (learner tunes them from trade outcomes)
         # Falls back to defaults (65/55/42) until enough data accumulates
