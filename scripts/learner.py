@@ -53,7 +53,7 @@ LIMITS = {
 }
 
 ROLLING_WINDOW   = 30   # trades to evaluate per pattern
-MIN_TRADES       = 10   # minimum before adjusting
+MIN_TRADES       =  6   # minimum before adjusting (lowered from 10 — act faster)
 STEP_SMALL       =  3   # small adjustment
 STEP_LARGE       =  7   # large adjustment
 WIN_RATE_TIGHTEN = 0.38  # below this → tighten
@@ -62,10 +62,15 @@ WIN_RATE_STRONG  = 0.72  # above this → large loosen + size boost
 WIN_RATE_POOR    = 0.25  # below this → large tighten + size cut
 QUIET_HOURS      = 48   # hours without a trade → auto-loosen
 
-BLACKLIST_MIN_TRADES = 15    # need at least this many before hard-disabling
+BLACKLIST_MIN_TRADES = 10    # need at least this many before hard-disabling (lowered from 15)
 BLACKLIST_WR         = 0.25  # win rate at or below this → auto-blacklist
 BLACKLIST_RECHECK_H  = 72    # hours before a blacklisted pattern gets a fresh chance
 ADX_BUCKET_MIN       = 6     # min ADX-tagged trades before acting on that bucket
+
+# Fast-track penalty — catches clearly bad coins before MIN_TRADES is reached
+FAST_TRACK_MIN_TRADES = 4    # minimum trades for fast-track
+FAST_TRACK_BAD_WR     = 0.30 # WR at or below this triggers early size penalty
+FAST_TRACK_SIZE_MULT  = 0.60 # size multiplier applied to fast-tracked bad patterns
 
 
 def _log(msg):
@@ -1710,6 +1715,68 @@ def _build_coin_profiles(conn):
 
 # ── Main runner ───────────────────────────────────────────────────────────────
 
+def _fast_track_bad_coins(conn):
+    """
+    Early warning system — acts before MIN_TRADES is reached.
+
+    For patterns with FAST_TRACK_MIN_TRADES+ trades and WR ≤ FAST_TRACK_BAD_WR,
+    immediately apply a size penalty so the bot bets less on proven losers
+    while waiting for enough data to do full threshold analysis.
+
+    Also restores size for patterns that were fast-tracked but have recovered.
+    Only touches size_mult — never changes RSI, score, or enabled flag.
+    """
+    c   = conn.cursor()
+    now = datetime.now(timezone.utc).isoformat()
+
+    c.execute("""
+        SELECT coin, direction, COUNT(*) as cnt,
+               SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) as wins
+        FROM paper_trades
+        WHERE status='closed' AND pnl IS NOT NULL AND pnl != 0
+          AND conviction_tier NOT IN ('watch', 'skipped')
+        GROUP BY coin, direction
+        HAVING cnt >= ? AND cnt < ?
+    """, (FAST_TRACK_MIN_TRADES, MIN_TRADES))
+    candidates = c.fetchall()
+
+    applied = 0
+    for coin, direction, cnt, wins in candidates:
+        wr      = wins / cnt
+        pattern = f"{coin}:{direction}"
+        _ensure_pattern(conn, pattern)
+
+        c.execute("SELECT size_mult FROM learned_thresholds WHERE pattern=?", (pattern,))
+        row = c.fetchone()
+        cur_mult = float(row[0]) if row else 1.0
+
+        if wr <= FAST_TRACK_BAD_WR and cur_mult > FAST_TRACK_SIZE_MULT:
+            conn.execute("""
+                UPDATE learned_thresholds SET size_mult=?, last_updated=? WHERE pattern=?
+            """, (FAST_TRACK_SIZE_MULT, now, pattern))
+            _log_change(conn, pattern, "size_mult", cur_mult, FAST_TRACK_SIZE_MULT,
+                        wr, cnt,
+                        f"fast-track penalty: {wr*100:.0f}% WR over {cnt} trades — "
+                        f"reducing size until {MIN_TRADES} trades reached")
+            applied += 1
+
+        elif wr > FAST_TRACK_BAD_WR and cur_mult <= FAST_TRACK_SIZE_MULT:
+            # Pattern has recovered — lift the fast-track penalty
+            conn.execute("""
+                UPDATE learned_thresholds SET size_mult=1.0, last_updated=? WHERE pattern=?
+            """, (now, pattern))
+            _log_change(conn, pattern, "size_mult", cur_mult, 1.0,
+                        wr, cnt,
+                        f"fast-track penalty lifted: {wr*100:.0f}% WR over {cnt} trades — "
+                        f"recovering to normal size")
+            applied += 1
+
+    if applied:
+        conn.commit()
+        _log(f"  fast-track: {applied} pattern(s) updated")
+    return applied
+
+
 def run_learner(conn):
     """
     Full learning cycle. Analyzes all active coin+direction patterns,
@@ -1733,6 +1800,9 @@ def run_learner(conn):
             continue
         _update_pattern_thresholds(conn, analysis)
         updated += 1
+
+    # Fast-track: penalise clearly bad coins before MIN_TRADES is reached
+    _fast_track_bad_coins(conn)
 
     _check_quiet_patterns(conn)
 
