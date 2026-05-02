@@ -28,6 +28,13 @@ from learner import (get_threshold, get_thresholds, is_pattern_enabled, run_lear
                      get_coin_profile, get_quality_thresholds,
                      get_atr_multiplier, get_rr_minimum, get_max_leverage,
                      get_combo_adjustment)
+try:
+    from ml_model import predict_confidence, confidence_to_size_mult
+    _ML_AVAILABLE = True
+except Exception:
+    _ML_AVAILABLE = False
+    def predict_confidence(_): return 0.5
+    def confidence_to_size_mult(_): return 1.0
 
 HL_INFO_API    = "https://api.hyperliquid.xyz/info"
 MAX_HOLD_HOURS = 72
@@ -641,11 +648,17 @@ def open_chart_trades(conn):
         if tp < sl * MIN_RR_RATIO:
             tp = min(MAX_TP, sl * MIN_RR_RATIO)
 
-        # Size — base adjusted by Kelly (coin history) + ATR (volatility) + strategy allocation
+        # ML confidence — predict win probability from full indicator state
+        ml_features = dict(chart_snap, coin=coin, direction=direction,
+                           conviction_tier="chart")
+        ml_conf     = predict_confidence(ml_features)
+        ml_mult     = confidence_to_size_mult(ml_conf)
+
+        # Size — base × Kelly × ATR × strategy allocation × ML confidence
         kelly_mult    = get_kelly_multiplier(conn, coin)
         atr_mult      = get_atr_size_mult(atr_abs, price)
-        strategy_mult = get_threshold(conn, "strategy", "chart", "size_mult")  # learned allocation
-        size = round(CHART_SIGNAL_BASE_SIZE * kelly_mult * atr_mult * strategy_mult, 2)
+        strategy_mult = get_threshold(conn, "strategy", "chart", "size_mult")
+        size = round(CHART_SIGNAL_BASE_SIZE * kelly_mult * atr_mult * strategy_mult * ml_mult, 2)
         size = max(CONVICTION_SIZES["weak"], min(CONVICTION_SIZES["standard"] * 2, size))
 
         # Market context
@@ -668,6 +681,8 @@ def open_chart_trades(conn):
                 f"score:{int(score)},align:{tf_alignment},exit:{exit_method}")
         if atr_abs is not None:
             tags += f",atr:{atr_abs:.6f}"
+        if _ML_AVAILABLE:
+            tags += f",ml:{ml_conf:.2f}"
 
         now = datetime.now(timezone.utc).isoformat()
         c.execute("""
@@ -678,7 +693,22 @@ def open_chart_trades(conn):
         """, (coin, direction, price, size, now, tp, sl, tags))
         trade_id = c.lastrowid
 
-        chart_snap = {"score": score, "verdict": "GO", "tf_alignment": tf_alignment}
+        # Run full chart analysis to get complete indicator snapshot for ML training
+        # (chart_signals only stores score + alignment — we need RSI, ADX, TF scores etc.)
+        try:
+            full_chart = chart_analyze(coin, direction)
+        except Exception:
+            full_chart = {}
+        # Merge chart_signals data into full analysis (prefer richer source)
+        chart_snap = full_chart if full_chart.get("rsi") is not None else {
+            "score": score, "verdict": "GO", "tf_alignment": tf_alignment,
+            "funding_rate": None,
+        }
+        # Always ensure score/alignment from the original signal are preserved
+        chart_snap["score"]        = score
+        chart_snap["tf_alignment"] = tf_alignment
+        if atr_abs is not None:
+            chart_snap["atr"] = atr_abs
         save_chart_snapshot(conn, trade_id, coin, direction, price, chart_snap, "chart", 1.0)
         c.execute("UPDATE chart_signals SET traded=1, status='active' WHERE id=?", (cs_id,))
         deduct_balance(conn, size, trade_id)
@@ -1156,6 +1186,15 @@ def open_paper_trades(conn):
         if _strat_mult != 1.0:
             size = round(size * _strat_mult, 2)
             tags = tags + f",strat_w:{_strat_mult:.2f}"
+
+        # ML confidence — predict win probability, scale size accordingly
+        _ml_features = dict(chart, coin=coin, direction=direction,
+                            conviction_tier=conviction_tier)
+        _ml_conf = predict_confidence(_ml_features)
+        _ml_mult = confidence_to_size_mult(_ml_conf)
+        if _ml_mult != 1.0:
+            size = round(size * _ml_mult, 2)
+            tags = tags + f",ml:{_ml_conf:.2f}"
 
         # Quality score gate — thresholds are adaptive (learner tunes them from trade outcomes)
         # Falls back to defaults (65/55/42) until enough data accumulates

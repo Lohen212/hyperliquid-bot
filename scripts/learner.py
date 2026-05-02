@@ -1993,6 +1993,13 @@ def run_learner(conn):
     # Dynamically shift size allocation between chart vs wallet signals
     run_strategy_allocation_learner(conn)
 
+    # Auto-retrain ML confidence model when enough new trades have closed
+    try:
+        from ml_model import maybe_retrain
+        maybe_retrain(conn, verbose=False)
+    except Exception as e:
+        _log(f"  ML model retrain skipped: {e}")
+
     total_patterns = len(patterns)
     _log(f"── Learner done — {updated}/{total_patterns} patterns evaluated ──────────────────")
     return updated
